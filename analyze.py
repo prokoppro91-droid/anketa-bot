@@ -16,6 +16,7 @@ AI-переданаліз для косметолога.
 import os
 import asyncio
 import logging
+from typing import Any
 
 log = logging.getLogger("anketa-bot.analyze")
 
@@ -67,7 +68,7 @@ async def _gemini(answers_text, image_bytes, mime):
         return None
     try:
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-        contents = [_user_prompt(answers_text)]
+        contents: list[Any] = [_user_prompt(answers_text)]
         if image_bytes:
             contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime))
         cfg = types.GenerateContentConfig(system_instruction=SYSTEM)

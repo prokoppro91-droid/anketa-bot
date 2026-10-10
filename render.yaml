@@ -19,3 +19,9 @@ services:
         value: "10"
       - key: REMIND_MINUTES
         value: "60"
+      # Google Sheets/Drive (Apps Script web app). Значення вписати в дашборді
+      # (репозиторій публічний — секрети не комітимо).
+      - key: SHEETS_WEBHOOK_URL
+        sync: false
+      - key: SHEETS_SECRET
+        sync: false

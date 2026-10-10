@@ -30,10 +30,11 @@ import base64
 import asyncio
 import logging
 import urllib.request
+from typing import Any
 
 for _stream in (sys.stdout, sys.stderr):
     try:
-        _stream.reconfigure(encoding="utf-8")
+        _stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
     except Exception:
         pass
 
@@ -45,6 +46,7 @@ except ImportError:
 
 from telegram import (
     Update,
+    Message,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
@@ -95,6 +97,28 @@ REMIND_AFTER = float(os.environ.get("REMIND_MINUTES", "60")) * 60
 SHEETS_URL = os.environ.get("SHEETS_WEBHOOK_URL", "").strip()
 SHEETS_SECRET = os.environ.get("SHEETS_SECRET", "").strip()
 
+# ── Веб-анкета (/web-anketa) ────────────────────────────────────────────────
+# 19.09 сайт переїхав на al-cosmetology.github.io; стара адреса лишилась як
+# переадресація. Тримаємо обидві: поки стару не вимкнено, звідти теж можуть
+# прийти заявки. Саме через застряглу тут стару адресу форма мовчала б навіть
+# після викочування — CORS відхиляв би запити з нового домену (знайдено 10.10).
+WEB_ANKETA_ORIGINS = (
+    "https://al-cosmetology.github.io",
+    "https://prokoppro91-droid.github.io",
+)
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
+
+MAX_BODY_BYTES = 7 * 1024 * 1024      # ліміт усього тіла запиту
+MAX_PHOTO_BYTES = 5 * 1024 * 1024     # ліміт декодованого фото
+MAX_STR_LEN = 1000                    # ліміт довжини одного значення
+MAX_LIST_ITEMS = 15                   # ліміт елементів списку-відповіді
+_VALID_ANSWER_KEYS = {q["key"] for q in QUESTIONS}
+_PHONE_RE = re.compile(r"^\+?\d{10,13}$")
+
+RATE_LIMIT_WINDOW = 600               # 10 хв
+RATE_LIMIT_MAX = 5                    # запитів з одного IP за вікно
+_rate_limit_hits: dict[str, list] = {}
+
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
@@ -115,6 +139,114 @@ FEEDBACK_TEXT = ("Вітаю! 🌸 Минув час після візиту д�
                  "За бажанням — надішліть фото результату 📸 (зі згодою на публікацію). "
                  "Нам це дуже важливо! 💖")
 FEEDBACK_THANKS = "Дякуємо за ваш відгук! 💖🌸 Анні буде дуже приємно."
+
+
+# ── Доступ до user_data (гарантовано dict у наших хендлерах) ─────────────────
+def _ud(context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any]:
+    """PTB типізує context.user_data як Optional; у хендлерах розмови воно
+    завжди присутнє. Повертає той самий dict (мутації зберігаються)."""
+    ud = context.user_data
+    assert ud is not None
+    return ud
+
+
+# ── Веб-анкета: CORS, rate-limit, валідація ──────────────────────────────────
+def _origin_allowed(origin):
+    return bool(origin) and (origin in WEB_ANKETA_ORIGINS or bool(_LOCAL_ORIGIN_RE.match(origin)))
+
+
+def _cors_headers(origin):
+    if not _origin_allowed(origin):
+        return {}
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+    }
+
+
+def _rate_limited(ip):
+    """True, якщо з цього IP вже було ≥ RATE_LIMIT_MAX запитів за останнє вікно."""
+    now = time.time()
+    hits = [t for t in _rate_limit_hits.get(ip, []) if now - t < RATE_LIMIT_WINDOW]
+    if len(hits) >= RATE_LIMIT_MAX:
+        _rate_limit_hits[ip] = hits
+        return True
+    hits.append(now)
+    _rate_limit_hits[ip] = hits
+    return False
+
+
+def _valid_str(s):
+    return isinstance(s, str) and len(s) <= MAX_STR_LEN
+
+
+def _validate_answers(raw_answers):
+    """Перевіряє словник відповідей: лише відомі ключі, рядок або список рядків."""
+    if not isinstance(raw_answers, dict):
+        return None, "Некоректний формат анкети"
+    cleaned = {}
+    for key, val in raw_answers.items():
+        if key not in _VALID_ANSWER_KEYS:
+            return None, f"Невідоме поле анкети: {key}"
+        if isinstance(val, list):
+            if len(val) > MAX_LIST_ITEMS or not all(_valid_str(v) for v in val):
+                return None, f"Некоректне значення поля «{key}»"
+        elif not _valid_str(val):
+            return None, f"Некоректне значення поля «{key}»"
+        cleaned[key] = val
+    return cleaned, None
+
+
+def _validate_phone(raw):
+    if not isinstance(raw, str):
+        return None
+    digits = re.sub(r"[\s()\-]", "", raw)
+    return digits if _PHONE_RE.match(digits) else None
+
+
+def _validate_photo_b64(b64_str):
+    """Повертає (bytes, None) або (None, текст помилки)."""
+    if b64_str.strip().lower().startswith("data:") and "," in b64_str:
+        b64_str = b64_str.split(",", 1)[1]
+    try:
+        img = base64.b64decode(b64_str, validate=False)
+    except Exception:
+        return None, "Не вдалося розпізнати фото (base64)"
+    if len(img) > MAX_PHOTO_BYTES:
+        return None, "Фото завелике (макс. 5 МБ)"
+    if img.startswith(b"\xff\xd8\xff") or img.startswith(b"\x89PNG\r\n\x1a\n"):
+        return img, None
+    if img[:4] == b"RIFF" and img[8:12] == b"WEBP":
+        return img, None
+    return None, "Непідтримуваний формат фото (потрібен JPEG/PNG/WEBP)"
+
+
+def _validate_web_payload(payload):
+    """Повертає (ok, error, cleaned) — cleaned = {"answers": ..., "photo_bytes": ...}."""
+    if not isinstance(payload, dict):
+        return False, "Некоректний запит", {}
+    if payload.get("consent") is not True:
+        return False, "Потрібна згода на обробку даних", {}
+    answers, err = _validate_answers(payload.get("answers"))
+    if err:
+        return False, err, {}
+    name = answers.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return False, "Не вказано ім'я", {}
+    phone = _validate_phone(answers.get("phone"))
+    if not phone:
+        return False, "Некоректний номер телефону", {}
+    answers["phone"] = phone
+    photo_bytes = None
+    photo_raw = payload.get("photo")
+    if photo_raw and not isinstance(photo_raw, str):
+        return False, "Некоректний формат фото", {}
+    if photo_raw:
+        photo_bytes, perr = _validate_photo_b64(photo_raw)
+        if perr:
+            return False, perr, {}
+    return True, "", {"answers": answers, "photo_bytes": photo_bytes}
 
 
 # ── Клавіатури / питання ─────────────────────────────────────────────────────
@@ -149,7 +281,7 @@ def _build_keyboard(q, selected=None):
 
 def _question_text(context, idx):
     q = QUESTIONS[idx]
-    num = len(context.user_data.get("answers", {})) + 1
+    num = len(_ud(context).get("answers", {})) + 1
     head = f"❓ Питання {num}\n\n{q['text']}"
     if q["type"] in ("choice", "multichoice") and q.get("allow_custom"):
         head += "\n\n✍️ Або напишіть свій варіант повідомленням."
@@ -162,7 +294,7 @@ def _should_ask(context, q):
     cond = q.get("ask_if")
     if not cond:
         return True
-    ans = context.user_data.get("answers", {}).get(cond["key"], "")
+    ans = _ud(context).get("answers", {}).get(cond["key"], "")
     if "equals" in cond:
         return ans == cond["equals"]
     if "contains" in cond:
@@ -171,9 +303,9 @@ def _should_ask(context, q):
 
 
 async def _send_question(context, chat_id):
-    idx = context.user_data["idx"]
+    idx = _ud(context)["idx"]
     q = QUESTIONS[idx]
-    context.user_data["multi"] = set()
+    _ud(context)["multi"] = set()
     _schedule_reminder(context, chat_id)
     await context.bot.send_message(
         chat_id=chat_id,
@@ -183,22 +315,22 @@ async def _send_question(context, chat_id):
 
 
 def _record(context, value):
-    idx = context.user_data["idx"]
+    idx = _ud(context)["idx"]
     q = QUESTIONS[idx]
-    context.user_data["answers"][q["key"]] = value
+    _ud(context)["answers"][q["key"]] = value
     if q["type"] == "contact":
-        context.user_data["phone"] = value
+        _ud(context)["phone"] = value
 
 
 async def _advance(context, chat_id):
     # режим редагування одного пункту → одразу назад до підсумку
-    if context.user_data.pop("editing", False):
+    if _ud(context).pop("editing", False):
         return await _show_summary(context, chat_id)
-    idx = context.user_data["idx"] + 1
+    idx = _ud(context)["idx"] + 1
     # пропустити неактуальні питання (розгалуження ask_if)
     while idx < len(QUESTIONS) and not _should_ask(context, QUESTIONS[idx]):
         idx += 1
-    context.user_data["idx"] = idx
+    _ud(context)["idx"] = idx
     if idx < len(QUESTIONS):
         await _send_question(context, chat_id)
         return ASKING
@@ -206,15 +338,24 @@ async def _advance(context, chat_id):
 
 
 # ── Підсумок / підтвердження ──────────────────────────────────────────────────
-def _summary_lines(context):
-    answers = context.user_data["answers"]
+def _fmt_val(v):
+    """Список (з веб-анкети) → рядок через кому; решта — як є."""
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v)
+    return str(v)
+
+
+def _summary_lines_from_answers(answers):
     lines = []
     for q in QUESTIONS:
         if q["key"] not in answers:
             continue  # пропущене (розгалуження) — не показуємо
-        val = answers[q["key"]]
-        lines.append(f"<b>{html.escape(q['label'])}:</b> {html.escape(str(val))}")
+        lines.append(f"<b>{html.escape(q['label'])}:</b> {html.escape(_fmt_val(answers[q['key']]))}")
     return lines
+
+
+def _summary_lines(context):
+    return _summary_lines_from_answers(_ud(context)["answers"])
 
 
 def _confirm_keyboard():
@@ -226,7 +367,7 @@ def _confirm_keyboard():
 
 
 def _edit_list_keyboard(context):
-    answers = context.user_data.get("answers", {})
+    answers = _ud(context).get("answers", {})
     rows = [[InlineKeyboardButton(f"{q['label']}", callback_data=f"edf:{i}")]
             for i, q in enumerate(QUESTIONS) if q["key"] in answers]
     rows.append([InlineKeyboardButton(EDIT_BACK, callback_data="editback")])
@@ -260,45 +401,56 @@ def _remove_reminder(context, chat_id):
 
 
 async def _reminder_job(context: ContextTypes.DEFAULT_TYPE):
-    await context.bot.send_message(context.job.chat_id, REMIND_TEXT)
+    job = context.job
+    if job is None or job.chat_id is None:
+        return
+    await context.bot.send_message(job.chat_id, REMIND_TEXT)
 
 
 # ── Хендлери розмови ──────────────────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    u = update.effective_user
-    log.info("START chat_id=%s name=%s username=%s", update.effective_chat.id,
-             u.full_name, u.username)
-    context.user_data["source"] = context.args[0] if context.args else "напряму"
+    msg, user, chat = update.message, update.effective_user, update.effective_chat
+    if msg is None or user is None or chat is None:
+        return ASKING
+    _ud(context).clear()
+    log.info("START chat_id=%s name=%s username=%s", chat.id,
+             user.full_name, user.username)
+    _ud(context)["source"] = context.args[0] if context.args else "напряму"
     kb = ReplyKeyboardMarkup([[KeyboardButton(START_BUTTON)]],
                              resize_keyboard=True, one_time_keyboard=True)
-    await update.message.reply_text(GREETING, reply_markup=kb)
-    context.user_data["awaiting_start"] = True
+    await msg.reply_text(GREETING, reply_markup=kb)
+    _ud(context)["awaiting_start"] = True
     return ASKING
 
 
 async def begin_survey(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["idx"] = 0
-    context.user_data["answers"] = {}
-    context.user_data["multi"] = set()
-    context.user_data.pop("awaiting_start", None)
-    await update.message.reply_text("Поїхали! 🚀💖", reply_markup=ReplyKeyboardRemove())
-    await _send_question(context, update.effective_chat.id)
+    msg, chat = update.message, update.effective_chat
+    if msg is None or chat is None:
+        return ASKING
+    _ud(context)["idx"] = 0
+    _ud(context)["answers"] = {}
+    _ud(context)["multi"] = set()
+    _ud(context).pop("awaiting_start", None)
+    await msg.reply_text("Поїхали! 🚀💖", reply_markup=ReplyKeyboardRemove())
+    await _send_question(context, chat.id)
     return ASKING
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    text = (update.message.text or "").strip()
+    msg, chat = update.message, update.effective_chat
+    if msg is None or chat is None:
+        return ASKING
+    chat_id = chat.id
+    text = (msg.text or "").strip()
 
-    if context.user_data.get("awaiting_start"):
+    if _ud(context).get("awaiting_start"):
         return await begin_survey(update, context)
 
-    if "idx" not in context.user_data:
-        await update.message.reply_text("Напишіть /start, щоб почати анкету 🙂")
+    if "idx" not in _ud(context):
+        await msg.reply_text("Напишіть /start, щоб почати анкету 🙂")
         return ASKING
 
-    idx = context.user_data["idx"]
+    idx = _ud(context)["idx"]
     q = QUESTIONS[idx]
     qtype = q["type"]
 
@@ -308,11 +460,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if qtype == "contact":
         _record(context, text)
-        await update.message.reply_text("Дякую 👍", reply_markup=ReplyKeyboardRemove())
+        await msg.reply_text("Дякую 👍", reply_markup=ReplyKeyboardRemove())
         return await _advance(context, chat_id)
 
     if qtype == "photo":
-        await update.message.reply_text(
+        await msg.reply_text(
             "Надішліть, будь ласка, саме фото 📷 або натисніть «Пропустити» 👇")
         return ASKING
 
@@ -320,47 +472,55 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _record(context, text)
         return await _advance(context, chat_id)
 
-    await update.message.reply_text("Будь ласка, скористайтеся кнопками вище 👆")
+    await msg.reply_text("Будь ласка, скористайтеся кнопками вище 👆")
     return ASKING
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if "idx" not in context.user_data:
+    msg, chat = update.message, update.effective_chat
+    if msg is None or chat is None:
         return ASKING
-    idx = context.user_data["idx"]
+    if "idx" not in _ud(context):
+        return ASKING
+    idx = _ud(context)["idx"]
     q = QUESTIONS[idx]
     if q["type"] != "photo":
-        await update.message.reply_text("Дякую! Спершу дайте відповідь на поточне питання 🙂")
+        await msg.reply_text("Дякую! Спершу дайте відповідь на поточне питання 🙂")
         return ASKING
-    sizes = update.message.photo
-    context.user_data["photo_file_id"] = sizes[-1].file_id           # повне — Анні в Telegram
+    sizes = msg.photo
+    _ud(context)["photo_file_id"] = sizes[-1].file_id           # повне — Анні в Telegram
     small = next((s for s in reversed(sizes) if (s.width or 0) <= 800), sizes[0])
-    context.user_data["photo_sheet_id"] = small.file_id              # зменшене — для таблиці
+    _ud(context)["photo_sheet_id"] = small.file_id              # зменшене — для таблиці
     _record(context, "📷 Фото надіслано")
-    await update.message.reply_text("Дякую за фото! 📷✨")
-    return await _advance(context, update.effective_chat.id)
+    await msg.reply_text("Дякую за фото! 📷✨")
+    return await _advance(context, chat.id)
 
 
 async def on_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if "idx" not in context.user_data:
+    msg, chat = update.message, update.effective_chat
+    if msg is None or chat is None or msg.contact is None:
         return ASKING
-    _record(context, update.message.contact.phone_number)
-    await update.message.reply_text("Дякую 👍", reply_markup=ReplyKeyboardRemove())
-    return await _advance(context, update.effective_chat.id)
+    if "idx" not in _ud(context):
+        return ASKING
+    _record(context, msg.contact.phone_number)
+    await msg.reply_text("Дякую 👍", reply_markup=ReplyKeyboardRemove())
+    return await _advance(context, chat.id)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query is None or query.message is None:
+        return ASKING
     await query.answer()
     chat_id = query.message.chat.id
 
-    if "idx" not in context.user_data:
+    if "idx" not in _ud(context):
         await query.edit_message_text("Сесію скинуто. Напишіть /start 🙂")
         return ASKING
 
-    idx = context.user_data["idx"]
+    idx = _ud(context)["idx"]
     q = QUESTIONS[idx]
-    data = query.data
+    data = query.data or ""
 
     if data == "photoskip" and q["type"] == "photo":
         _record(context, "— (клієнт надішле фото пізніше)")
@@ -375,13 +535,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("m:") and q["type"] == "multichoice":
         i = int(data[2:])
-        sel = context.user_data.setdefault("multi", set())
+        sel = _ud(context).setdefault("multi", set())
         sel.symmetric_difference_update({i})
-        await query.edit_message_reply_markup(reply_markup=_build_keyboard(q, sel))
+        kb = _build_keyboard(q, sel)
+        assert isinstance(kb, InlineKeyboardMarkup)
+        await query.edit_message_reply_markup(reply_markup=kb)
         return ASKING
 
     if data == "mdone" and q["type"] == "multichoice":
-        sel = context.user_data.get("multi", set())
+        sel = _ud(context).get("multi", set())
         if not sel:
             await query.answer("Оберіть хоча б один варіант або напишіть свій 🙂", show_alert=True)
             return ASKING
@@ -395,16 +557,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query is None or query.message is None:
+        return CONFIRM
     await query.answer()
-    data = query.data
+    data = query.data or ""
     chat_id = query.message.chat.id
 
     if data == "redo":
         await query.edit_message_text("Гаразд, починаємо спочатку 🔄")
-        context.user_data["idx"] = 0
-        context.user_data["answers"] = {}
-        context.user_data["multi"] = set()
-        context.user_data.pop("photo_file_id", None)
+        _ud(context)["idx"] = 0
+        _ud(context)["answers"] = {}
+        _ud(context)["multi"] = set()
+        _ud(context).pop("photo_file_id", None)
         await _send_question(context, chat_id)
         return ASKING
 
@@ -419,8 +583,8 @@ async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return CONFIRM
 
     if data.startswith("edf:"):
-        context.user_data["idx"] = int(data[4:])
-        context.user_data["editing"] = True
+        _ud(context)["idx"] = int(data[4:])
+        _ud(context)["editing"] = True
         await query.edit_message_text("Гаразд, виправимо цей пункт 👇")
         await _send_question(context, chat_id)
         return ASKING
@@ -432,7 +596,7 @@ async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_ai_analysis(update, context)
         _store_anketa(update, context)
         await _save_to_sheets(update, context)
-        context.user_data.clear()
+        _ud(context).clear()
         return ConversationHandler.END
 
     return CONFIRM
@@ -451,39 +615,51 @@ def _admin_keyboard(user):
     ])
 
 
-async def _send_to_admins(update, context):
-    user = update.effective_user
-    answers = context.user_data["answers"]
-    phone = context.user_data.get("phone", answers.get("phone", "—"))
-    username = f"@{user.username}" if user.username else "немає username"
-    tg_name = html.escape(user.full_name or "—")
+def _admin_keyboard_web():
+    """Без «Написати клієнту» — для веб-анкети немає user.id/username Telegram."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Записати", callback_data="adm:book:0"),
+         InlineKeyboardButton("⏳ Передзвонити", callback_data="adm:call:0")],
+    ])
 
+
+async def _send_to_admins_core(bot, answers, phone, contact_line, kb,
+                                photo_file_id=None, photo_bytes=None):
     header = (
         "🆕 <b>НОВА АНКЕТА КЛІЄНТА</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"📱 <b>Телефон:</b> {html.escape(str(phone))}\n"
-        f"👤 <b>Telegram:</b> {tg_name} ({html.escape(username)})\n"
+        f"{contact_line}"
         "━━━━━━━━━━━━━━━━━━━━\n"
     )
-    body = "\n".join(_summary_lines(context))
-    text = header + body
-    photo_id = context.user_data.get("photo_file_id")
-    kb = _admin_keyboard(user)
-
+    text = header + "\n".join(_summary_lines_from_answers(answers))
     if not ADMIN_IDS:
         log.warning("⚠️ ADMIN_IDS порожній — нікому надсилати анкету!")
         return
-
+    caption = f"📷 Фото обличчя — {html.escape(_fmt_val(answers.get('name', 'клієнт')))}"
     for aid in ADMIN_IDS:
         try:
-            await context.bot.send_message(aid, text, parse_mode=ParseMode.HTML,
-                                           reply_markup=kb, disable_web_page_preview=True)
-            if photo_id:
-                await context.bot.send_photo(
-                    aid, photo_id,
-                    caption=f"📷 Фото обличчя — {html.escape(answers.get('name', 'клієнт'))}")
+            await bot.send_message(aid, text, parse_mode=ParseMode.HTML,
+                                   reply_markup=kb, disable_web_page_preview=True)
+            if photo_file_id:
+                await bot.send_photo(aid, photo_file_id, caption=caption)
+            elif photo_bytes:
+                await bot.send_photo(aid, photo_bytes, caption=caption)
         except Exception as e:
             log.warning("Не вдалося надіслати анкету адміну %s: %s", aid, e)
+
+
+async def _send_to_admins(update, context):
+    user = update.effective_user
+    answers = _ud(context)["answers"]
+    phone = _ud(context).get("phone", answers.get("phone", "—"))
+    username = f"@{user.username}" if user.username else "немає username"
+    tg_name = html.escape(user.full_name or "—")
+    contact_line = f"👤 <b>Telegram:</b> {tg_name} ({html.escape(username)})\n"
+    photo_id = _ud(context).get("photo_file_id")
+
+    await _send_to_admins_core(context.bot, answers, phone, contact_line,
+                               _admin_keyboard(user), photo_file_id=photo_id)
     log.info("Анкету надіслано адмінам %s (від user_id=%s)", ADMIN_IDS, user.id)
 
 
@@ -504,9 +680,12 @@ def _split_message(text, limit=3900):
     return parts or [text]
 
 
+def _answers_plain_from(answers):
+    return "\n".join(f"{q['label']}: {_fmt_val(answers.get(q['key'], '—'))}" for q in QUESTIONS)
+
+
 def _answers_plain(context):
-    answers = context.user_data["answers"]
-    return "\n".join(f"{q['label']}: {answers.get(q['key'], '—')}" for q in QUESTIONS)
+    return _answers_plain_from(_ud(context)["answers"])
 
 
 async def _send_ai_analysis(update, context):
@@ -516,7 +695,7 @@ async def _send_ai_analysis(update, context):
     answers_text = _answers_plain(context)
 
     image_bytes = None
-    photo_id = context.user_data.get("photo_file_id")
+    photo_id = _ud(context).get("photo_file_id")
     if photo_id:
         try:
             f = await context.bot.get_file(photo_id)
@@ -528,7 +707,7 @@ async def _send_ai_analysis(update, context):
     if not analysis:
         return  # ключа немає або помилка — мовчки пропускаємо
 
-    name = context.user_data["answers"].get("name", "клієнт")
+    name = _ud(context)["answers"].get("name", "клієнт")
     text = (f"🤖 <b>AI-аналіз (чернетка для Анни)</b>\nКлієнт: {html.escape(str(name))}\n"
             "━━━━━━━━━━━━━━━━━━━━\n" + html.escape(analysis))
     # Telegram обмежує повідомлення 4096 символами — ріжемо на частини
@@ -543,31 +722,30 @@ async def _send_ai_analysis(update, context):
     log.info("AI-аналіз надіслано адмінам (%d част.)", len(chunks))
 
 
-async def _save_to_sheets(update, context):
+async def _save_to_sheets_core(bot, answers, source, username_label, telegram_id_label,
+                                photo_file_id=None, photo_b64=None):
     """Надсилає анкету рядком у Google Sheets (через Apps Script). Тихо пропускає, якщо не налаштовано."""
     if not SHEETS_URL:
         return
-    answers = context.user_data.get("answers", {})
-    user = update.effective_user
     headers = (["Дата"] + [q["label"] for q in QUESTIONS]
                + ["Джерело", "Username", "Telegram ID", "🔍 Велике фото"])
     row = ([time.strftime("%Y-%m-%d %H:%M")]
-           + [str(answers.get(q["key"], "")) for q in QUESTIONS]
-           + [context.user_data.get("source", "напряму"),
-              ("@" + user.username) if user.username else "",
-              str(user.id), ""])
+           + [_fmt_val(answers.get(q["key"], "")) for q in QUESTIONS]
+           + [source, username_label, telegram_id_label, ""])
     data = {"secret": SHEETS_SECRET, "headers": headers, "row": row}
     # фото обличчя — мініатюра в комірці + посилання «відкрити на весь екран»
-    photo_id = context.user_data.get("photo_sheet_id") or context.user_data.get("photo_file_id")
-    if photo_id:
+    if photo_file_id and bot is not None:
         try:
-            f = await context.bot.get_file(photo_id)
+            f = await bot.get_file(photo_file_id)
             img = bytes(await f.download_as_bytearray())
-            data["photo"] = base64.standard_b64encode(img).decode("ascii")
-            data["photoCol"] = headers.index("Фото обличчя")
-            data["linkCol"] = headers.index("🔍 Велике фото")
+            photo_b64 = base64.standard_b64encode(img).decode("ascii")
         except Exception as e:
             log.warning("Sheets: фото не додано: %s", e)
+            photo_b64 = None
+    if photo_b64:
+        data["photo"] = photo_b64
+        data["photoCol"] = headers.index("Фото обличчя")
+        data["linkCol"] = headers.index("🔍 Велике фото")
     payload = json.dumps(data).encode("utf-8")
 
     def _post():
@@ -582,10 +760,20 @@ async def _save_to_sheets(update, context):
         log.warning("Не вдалося зберегти в Google Sheets: %s", e)
 
 
+async def _save_to_sheets(update, context):
+    answers = _ud(context).get("answers", {})
+    user = update.effective_user
+    photo_id = _ud(context).get("photo_sheet_id") or _ud(context).get("photo_file_id")
+    await _save_to_sheets_core(
+        context.bot, answers, _ud(context).get("source", "напряму"),
+        ("@" + user.username) if user.username else "", str(user.id),
+        photo_file_id=photo_id)
+
+
 def _store_anketa(update, context):
     user = update.effective_user
-    name = context.user_data["answers"].get("name", "—")
-    source = context.user_data.get("source", "напряму")
+    name = _ud(context)["answers"].get("name", "—")
+    source = _ud(context).get("source", "напряму")
     try:
         store.add_anketa(user.id, name, user.username, source, FEEDBACK_DELAY,
                          answers_text=_answers_plain(context))
@@ -596,13 +784,15 @@ def _store_anketa(update, context):
 # ── Кнопки дій адміна під анкетою ─────────────────────────────────────────────
 async def on_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query is None or not isinstance(query.message, Message):
+        return
     await query.answer()
     try:
-        _, action, _uid = query.data.split(":")
+        _, action, _uid = (query.data or "").split(":")
     except ValueError:
         return
     status = {"book": "✅ Записаний", "call": "⏳ Передзвонити"}.get(action, "")
-    who = html.escape(update.effective_user.full_name or "адмін")
+    who = html.escape((update.effective_user.full_name if update.effective_user else None) or "адмін")
     stamp = time.strftime("%d.%m %H:%M")
 
     base = query.message.text_html or query.message.text or ""
@@ -630,7 +820,7 @@ async def feedback_checker(context: ContextTypes.DEFAULT_TYPE):
             log.warning("Не вдалося надіслати запит відгуку %s: %s", entry["uid"], e)
 
 
-async def _push_analysis_to_admins(context, client_label, answers_text, image_bytes):
+async def _push_analysis_to_admins(bot, client_label, answers_text, image_bytes):
     """Будує AI-аналіз (фото + контекст анкети) і шле адмінам частинами."""
     analysis = await analyze.build_analysis(
         answers_text or "Аналіз лише за фото (анкета недоступна). Оціни стан шкіри за зображенням.",
@@ -642,38 +832,70 @@ async def _push_analysis_to_admins(context, client_label, answers_text, image_by
     for aid in ADMIN_IDS:
         for ch in _split_message(head + html.escape(analysis), 3900):
             try:
-                await context.bot.send_message(aid, ch, parse_mode=ParseMode.HTML,
-                                                disable_web_page_preview=True)
+                await bot.send_message(aid, ch, parse_mode=ParseMode.HTML,
+                                       disable_web_page_preview=True)
             except Exception as e:
                 log.warning("AI-аналіз адміну %s не надіслано: %s", aid, e)
     return True
 
 
+async def _process_web_anketa(bot, answers, photo_bytes):
+    """Фонова обробка анкети із застосунку: адміни, Google Sheets, AI-аналіз.
+    Під WEB_TEST=1 нічого не шле — лише логує (для локального тесту без реального бота)."""
+    if os.environ.get("WEB_TEST"):
+        log.info("[WEB_TEST] web-anketa отримана: %s | фото: %s байт",
+                 {k: _fmt_val(v) for k, v in answers.items()},
+                 len(photo_bytes) if photo_bytes else 0)
+        return
+
+    name = answers.get("name", "клієнт")
+    try:
+        await _send_to_admins_core(bot, answers, answers.get("phone", "—"),
+                                   "📱 <b>З застосунку</b>\n", _admin_keyboard_web(),
+                                   photo_bytes=photo_bytes)
+        log.info("Анкету (застосунок) надіслано адмінам %s", ADMIN_IDS)
+    except Exception as e:
+        log.warning("web-anketa: не вдалося надіслати анкету адмінам: %s", e)
+
+    try:
+        await _push_analysis_to_admins(bot, name, _answers_plain_from(answers), photo_bytes)
+    except Exception as e:
+        log.warning("web-anketa: AI-аналіз не вдався: %s", e)
+
+    try:
+        photo_b64 = base64.standard_b64encode(photo_bytes).decode("ascii") if photo_bytes else None
+        await _save_to_sheets_core(None, answers, "застосунок", "", "", photo_b64=photo_b64)
+    except Exception as e:
+        log.warning("web-anketa: не вдалося зберегти в Google Sheets: %s", e)
+
+
 async def on_free_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Повідомлення поза анкетою: фото від аналітика → AI-аналіз;
     відгук від клієнта → пересилаємо адмінам; інше → підказка."""
-    user = update.effective_user
+    msg, user, chat = update.message, update.effective_user, update.effective_chat
+    if msg is None or user is None or chat is None:
+        return
 
     # Аналітик (Анна/власник) надіслав фото → AI-аналіз цього фото
-    if update.message.photo and user.id in ANALYST_IDS:
-        await update.message.reply_text("🔎 Аналізую фото… (кілька секунд)")
+    if msg.photo and user.id in ANALYST_IDS:
+        await msg.reply_text("🔎 Аналізую фото… (кілька секунд)")
         try:
-            f = await context.bot.get_file(update.message.photo[-1].file_id)
+            f = await context.bot.get_file(msg.photo[-1].file_id)
             img = bytes(await f.download_as_bytearray())
         except Exception as e:
             log.warning("Аналітик: не вдалося завантажити фото: %s", e)
-            await update.message.reply_text("😕 Не вдалося завантажити фото. Спробуйте ще раз.")
+            await msg.reply_text("😕 Не вдалося завантажити фото. Спробуйте ще раз.")
             return
-        ctx_text = (update.message.caption or "").strip() or \
+        ctx_text = (msg.caption or "").strip() or \
             "Аналіз лише за фото (анкета недоступна). Оціни стан шкіри за зображенням."
         analysis = await analyze.build_analysis(ctx_text, image_bytes=img)
         if not analysis:
-            await update.message.reply_text("AI зараз недоступний — спробуйте трохи пізніше.")
+            await msg.reply_text("AI зараз недоступний — спробуйте трохи пізніше.")
             return
         head = "🤖 <b>AI-аналіз за фото</b>\n━━━━━━━━━━━━━━━━━━━━\n"
         for ch in _split_message(head + html.escape(analysis), 3900):
-            await update.message.reply_text(ch, parse_mode=ParseMode.HTML,
-                                            disable_web_page_preview=True)
+            await msg.reply_text(ch, parse_mode=ParseMode.HTML,
+                                 disable_web_page_preview=True)
         return
     if store.is_awaiting_feedback(user.id):
         username = f"@{user.username}" if user.username else "немає username"
@@ -682,19 +904,18 @@ async def on_free_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for aid in ADMIN_IDS:
             try:
                 await context.bot.send_message(aid, head, parse_mode=ParseMode.HTML)
-                await context.bot.copy_message(aid, update.effective_chat.id,
-                                                update.message.message_id)
+                await context.bot.copy_message(aid, chat.id, msg.message_id)
             except Exception as e:
                 log.warning("Не вдалося переслати відгук адміну %s: %s", aid, e)
         store.clear_awaiting(user.id)
-        await update.message.reply_text(FEEDBACK_THANKS)
-    elif update.message.photo:
+        await msg.reply_text(FEEDBACK_THANKS)
+    elif msg.photo:
         # Клієнт надіслав фото ПІСЛЯ анкети (напр. тиснув «надішлю пізніше»)
-        await update.message.reply_text("Дякую! Передаю фото Анні… 📷")
+        await msg.reply_text("Дякую! Передаю фото Анні… 📷")
         rec = store.last_anketa(user.id)
         name = (rec or {}).get("name") or user.full_name or "клієнт"
         uname = f"@{user.username}" if user.username else "—"
-        fid = update.message.photo[-1].file_id
+        fid = msg.photo[-1].file_id
         for aid in ADMIN_IDS:
             try:
                 await context.bot.send_photo(
@@ -706,18 +927,21 @@ async def on_free_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             f = await context.bot.get_file(fid)
             img = bytes(await f.download_as_bytearray())
-            await _push_analysis_to_admins(context, name, (rec or {}).get("answers", ""), img)
+            await _push_analysis_to_admins(context.bot, name, (rec or {}).get("answers", ""), img)
         except Exception as e:
             log.warning("AI для пізнього фото не вдався: %s", e)
-        await update.message.reply_text("Готово — фото передала Анні 💖✨")
+        await msg.reply_text("Готово — фото передала Анні 💖✨")
     else:
-        await update.message.reply_text("Напишіть /start, щоб заповнити анкету 🙂")
+        await msg.reply_text("Напишіть /start, щоб заповнити анкету 🙂")
 
 
 # ── Команди ───────────────────────────────────────────────────────────────────
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("Ця команда лише для адміністратора 🔒")
+    msg, user = update.message, update.effective_user
+    if msg is None or user is None:
+        return
+    if user.id not in ADMIN_IDS:
+        await msg.reply_text("Ця команда лише для адміністратора 🔒")
         return
     s = store.stats()
     lines = ["📊 <b>Статистика анкет</b>",
@@ -728,20 +952,26 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("\n<b>Джерела:</b>")
         for src, n in sorted(s["by_source"].items(), key=lambda x: -x[1]):
             lines.append(f"• {html.escape(src)}: {n}")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    _remove_reminder(context, update.effective_chat.id)
-    context.user_data.clear()
-    await update.message.reply_text("Анкету скасовано. Напишіть /start, щоб почати знову.",
-                                    reply_markup=ReplyKeyboardRemove())
+    msg, chat = update.message, update.effective_chat
+    if chat is not None:
+        _remove_reminder(context, chat.id)
+    _ud(context).clear()
+    if msg is not None:
+        await msg.reply_text("Анкету скасовано. Напишіть /start, щоб почати знову.",
+                             reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
 
 
 async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"Ваш chat_id: {update.effective_chat.id}\nВпишіть це число у ADMIN_CHAT_IDS.")
+    msg, chat = update.message, update.effective_chat
+    if msg is None or chat is None:
+        return
+    await msg.reply_text(
+        f"Ваш chat_id: {chat.id}\nВпишіть це число у ADMIN_CHAT_IDS.")
 
 
 def _maybe_start_health_server():
@@ -761,7 +991,7 @@ def _maybe_start_health_server():
             self.end_headers()
             self.wfile.write(b"anketa-bot alive")
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
     def _serve():
@@ -771,6 +1001,110 @@ def _maybe_start_health_server():
     log.info("🌐 Health-сервер на порту %s (для Render/UptimeRobot)", port)
 
 
+async def _run_webhook_server(app, external, port):
+    """Кастомний webhook-сервер (starlette + uvicorn) за офіційним прикладом PTB
+    customwebhookbot: /hook — апдейти Telegram, /health — health-чек,
+    /web-anketa — анкета із застосунку (GitHub Pages), без Telegram.
+
+    Env-перемикачі для локального тесту:
+      SKIP_SET_WEBHOOK=1 — не викликати bot.set_webhook (не потрібна мережа/реальний токен)
+      WEB_TEST=1         — не запускати PTB-лайфцикл (app.start/stop, потребує валідний
+                           токен для get_me) і не слати нікуди реальні дані з /web-anketa —
+                           лише логувати їх
+    """
+    import hashlib
+    import uvicorn
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, PlainTextResponse, Response
+    from starlette.routing import Route
+
+    secret = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:40]
+    webhook_url = f"{external.rstrip('/')}/hook"
+
+    async def hook(request: Request) -> Response:
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+            return Response(status_code=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return Response(status_code=400)
+        await app.update_queue.put(Update.de_json(data=data, bot=app.bot))
+        return Response()
+
+    async def health(_: Request) -> PlainTextResponse:
+        return PlainTextResponse("ok")
+
+    async def web_anketa(request: Request) -> Response:
+        origin = request.headers.get("origin")
+        headers = _cors_headers(origin)
+
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=headers)
+
+        try:
+            declared_len = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            declared_len = 0
+        if declared_len > MAX_BODY_BYTES:
+            return JSONResponse({"ok": False, "error": "Забагато даних"},
+                                status_code=413, headers=headers)
+
+        body = await request.body()
+        if len(body) > MAX_BODY_BYTES:
+            return JSONResponse({"ok": False, "error": "Забагато даних"},
+                                status_code=413, headers=headers)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Некоректний JSON"},
+                                status_code=400, headers=headers)
+
+        if str(payload.get("website") or "").strip():
+            return JSONResponse({"ok": True}, headers=headers)  # honeypot — тихо ігноруємо
+
+        ip = (request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+              or (request.client.host if request.client else "unknown"))
+        if _rate_limited(ip):
+            return JSONResponse({"ok": False, "error": "Забагато запитів. Спробуйте пізніше."},
+                                status_code=429, headers=headers)
+
+        ok, err, cleaned = _validate_web_payload(payload)
+        if not ok:
+            return JSONResponse({"ok": False, "error": err}, status_code=400, headers=headers)
+
+        asyncio.create_task(_process_web_anketa(app.bot, cleaned["answers"], cleaned["photo_bytes"]))
+        return JSONResponse({"ok": True}, headers=headers)
+
+    starlette_app = Starlette(routes=[
+        Route("/hook", hook, methods=["POST"]),
+        Route("/health", health, methods=["GET"]),
+        Route("/web-anketa", web_anketa, methods=["POST", "OPTIONS"]),
+    ])
+    webserver = uvicorn.Server(config=uvicorn.Config(
+        app=starlette_app, port=port, host="0.0.0.0", use_colors=False))
+
+    if os.environ.get("SKIP_SET_WEBHOOK"):
+        log.info("⏭️ SKIP_SET_WEBHOOK=1 — set_webhook пропущено (локальний тест)")
+    else:
+        await app.bot.set_webhook(url=webhook_url, secret_token=secret,
+                                  allowed_updates=Update.ALL_TYPES)
+        log.info("✅ Webhook встановлено: %s", webhook_url)
+
+    log.info("✅ Бот запущено у WEBHOOK-режимі (custom starlette/uvicorn): %s. Адміни: %s",
+             external, ADMIN_IDS)
+
+    if os.environ.get("WEB_TEST"):
+        log.info("🧪 WEB_TEST=1 — пропускаю app.start()/stop() (потребує реальний токен), "
+                 "лише HTTP-сервер для curl-тестів")
+        await webserver.serve()
+    else:
+        async with app:
+            await app.start()
+            await webserver.serve()
+            await app.stop()
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("❌ Не задано BOT_TOKEN. Див. README.md")
@@ -778,7 +1112,16 @@ def main():
         log.warning("⚠️ ADMIN_IDS не задано — анкети нікому не надсилатимуться. "
                     "Напишіть боту /whoami і впишіть число у ADMIN_CHAT_IDS.")
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    external = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("WEBHOOK_URL")
+    port = int(os.environ.get("PORT", "0") or 0)
+    use_webhook = bool(external and port)
+
+    builder = Application.builder().token(BOT_TOKEN)
+    if use_webhook:
+        # Кастомний webhook-сервер сам ставить апдейти в update_queue —
+        # вбудований Updater (polling/run_webhook) тут не потрібен.
+        builder = builder.updater(None)
+    app = builder.build()
 
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
@@ -807,24 +1150,10 @@ def main():
     if app.job_queue:
         app.job_queue.run_repeating(feedback_checker, interval=3600, first=15)
 
-    external = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("WEBHOOK_URL")
-    port = int(os.environ.get("PORT", "0") or 0)
-
-    if external and port:
-        # Хмарний режим (Render): webhook — вхідні апдейти будять сервіс,
-        # пінгер не потрібен, конфлікту з локальною копією немає.
-        import hashlib
-        secret = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:40]
-        log.info("✅ Бот запущено у WEBHOOK-режимі: %s. Адміни: %s", external, ADMIN_IDS)
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=port,
-            url_path="hook",
-            webhook_url=f"{external.rstrip('/')}/hook",
-            secret_token=secret,
-            allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=False,
-        )
+    if use_webhook:
+        # Хмарний режим (Render): кастомний webhook-сервер (starlette/uvicorn) —
+        # вхідні апдейти Telegram + /health + /web-anketa для застосунку.
+        asyncio.run(_run_webhook_server(app, external, port))
     else:
         # Локальний режим: звичайний polling.
         _maybe_start_health_server()

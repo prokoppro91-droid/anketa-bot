@@ -36,6 +36,7 @@ def lerp(a, b, t):
 def gradient(top, bottom):
     img = Image.new("RGB", (S, S), top)
     px = img.load()
+    assert px is not None
     for y in range(S):
         c = lerp(top, bottom, y / (S - 1))
         for x in range(S):
@@ -119,7 +120,7 @@ def make(name, top, bottom, ring, mono_color, sub_color, glow=True):
     bb2 = d.textbbox((0, 0), "Анна Людвик", font=fname)
     d.text(((S - (bb2[2] - bb2[0])) / 2, int(S * 0.70)), "Анна Людвик", font=fname, fill=mono_color)
 
-    img = img.resize((SIZE, SIZE), Image.LANCZOS)
+    img = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
     path = OUT / f"avatar_{name}.png"
     img.save(path, "PNG")
     print("✅", path)
