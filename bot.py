@@ -117,6 +117,7 @@ _PHONE_RE = re.compile(r"^\+?\d{10,13}$")
 
 RATE_LIMIT_WINDOW = 600               # 10 хв
 RATE_LIMIT_MAX = 5                    # запитів з одного IP за вікно
+RATE_LIMIT_GLOBAL_MAX = 60            # сумарно за вікно, страховка від підміни IP
 _rate_limit_hits: dict[str, list] = {}
 
 logging.basicConfig(
@@ -165,9 +166,40 @@ def _cors_headers(origin):
     }
 
 
+def _client_ip(request):
+    """IP клієнта з X-Forwarded-For.
+
+    Беремо ОСТАННЮ ланку, а не першу. Заголовок дописує кожен проксі з
+    кінця, тож усе, що лівіше, надсилає сам клієнт і може вигадати. Перша
+    ланка дозволяла обійти обмеження частоти повністю: досить міняти
+    X-Forwarded-For на кожному запиті.
+    """
+    xff = request.headers.get("x-forwarded-for", "")
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    if parts:
+        return parts[-1]
+    return request.client.host if request.client else "unknown"
+
+
 def _rate_limited(ip):
-    """True, якщо з цього IP вже було ≥ RATE_LIMIT_MAX запитів за останнє вікно."""
+    """True, якщо вичерпано ліміт — для цього IP або загальний.
+
+    Загальний ліміт потрібен тому, що жоден IP за проксі не можна вважати
+    цілком надійним: якщо спосіб підміни все-таки знайдеться, він обмежить
+    сумарне навантаження. Заразом чистимо словник — інакше він ріс би на
+    кожен новий ключ і сам став би витоком памʼяті.
+    """
     now = time.time()
+    for key in [k for k, v in _rate_limit_hits.items()
+                if not v or now - v[-1] >= RATE_LIMIT_WINDOW]:
+        _rate_limit_hits.pop(key, None)
+
+    total = sum(len(v) for v in _rate_limit_hits.values())
+    if total >= RATE_LIMIT_GLOBAL_MAX:
+        log.warning("web-anketa: загальний ліміт %s запитів за вікно вичерпано",
+                    RATE_LIMIT_GLOBAL_MAX)
+        return True
+
     hits = [t for t in _rate_limit_hits.get(ip, []) if now - t < RATE_LIMIT_WINDOW]
     if len(hits) >= RATE_LIMIT_MAX:
         _rate_limit_hits[ip] = hits
@@ -1042,6 +1074,11 @@ async def _run_webhook_server(app, external, port):
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=headers)
 
+        # Ліміт рахуємо ПОТОКОМ, а не за Content-Length: цей заголовок
+        # необовʼязковий (chunked-запит іде без нього), і тоді перевірка
+        # «declared_len > MAX» пропускала будь-який обсяг, а request.body()
+        # буферизував усе в памʼять — одного запиту досить, щоб покласти
+        # безкоштовний інстанс. Обриваємо, щойно перевищено ліміт.
         try:
             declared_len = int(request.headers.get("content-length") or 0)
         except ValueError:
@@ -1050,10 +1087,14 @@ async def _run_webhook_server(app, external, port):
             return JSONResponse({"ok": False, "error": "Забагато даних"},
                                 status_code=413, headers=headers)
 
-        body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
-            return JSONResponse({"ok": False, "error": "Забагато даних"},
-                                status_code=413, headers=headers)
+        chunks, total = [], 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                return JSONResponse({"ok": False, "error": "Забагато даних"},
+                                    status_code=413, headers=headers)
+            chunks.append(chunk)
+        body = b"".join(chunks)
         try:
             payload = json.loads(body.decode("utf-8"))
         except Exception:
@@ -1063,8 +1104,7 @@ async def _run_webhook_server(app, external, port):
         if str(payload.get("website") or "").strip():
             return JSONResponse({"ok": True}, headers=headers)  # honeypot — тихо ігноруємо
 
-        ip = (request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-              or (request.client.host if request.client else "unknown"))
+        ip = _client_ip(request)
         if _rate_limited(ip):
             return JSONResponse({"ok": False, "error": "Забагато запитів. Спробуйте пізніше."},
                                 status_code=429, headers=headers)
