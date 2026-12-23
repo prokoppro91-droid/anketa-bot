@@ -1208,6 +1208,21 @@ def main():
     # періодична перевірка черги відгуків (щогодини)
     if app.job_queue:
         app.job_queue.run_repeating(feedback_checker, interval=3600, first=15)
+        if use_webhook:
+            # Безкоштовний Render присипляє сервіс після ~15 хв без вхідних запитів;
+            # під час пробудження Telegram отримує 429 і відкладає доставку —
+            # клієнти бачать «мертвого» бота. Пінгуємо власну зовнішню адресу кожні 10 хв.
+            ping_url = f"{external.rstrip('/')}/health"
+
+            async def _keep_awake(_ctx):
+                import urllib.request
+                try:
+                    await asyncio.to_thread(
+                        lambda: urllib.request.urlopen(ping_url, timeout=30).read())
+                except Exception as e:
+                    log.warning("keep-awake: пінг %s не вдався: %s", ping_url, e)
+
+            app.job_queue.run_repeating(_keep_awake, interval=600, first=60)
 
     if use_webhook:
         # Хмарний режим (Render): кастомний webhook-сервер (starlette/uvicorn) —
